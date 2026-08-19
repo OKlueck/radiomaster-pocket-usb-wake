@@ -1,0 +1,312 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+VID="0483"
+PID="df11"
+TIMEOUT="${TIMEOUT:-20}"
+COUNTDOWN="${COUNTDOWN:-3}"
+METHOD="${METHOD:-raw}"
+
+usage() {
+  cat <<EOF
+RadioMaster Pocket USB Wake
+
+Wake a RadioMaster Pocket without batteries from STM32 DFU mode.
+
+Usage:
+  radiomaster-pocket-usb-wake
+  ./radiomaster-pocket-usb-wake
+
+What to do:
+  1. Remove batteries if you want.
+  2. Plug a real data USB-C cable into the TOP USB-C port.
+  3. Run this script.
+  4. When prompted, HOLD the physical power button until EdgeTX screen lights up.
+
+Env options:
+  TIMEOUT=30       wait seconds for STM32 DFU device, default 20
+  COUNTDOWN=5     seconds after prompt before reset, default 3
+  METHOD=raw      exact Betaflight-like USB DFU control-transfer sequence, default
+  METHOD=leave    dfu-util DfuSe leave attempt
+  METHOD=reset    only send USB reset
+  METHOD=detach   dfu-util detach + USB reset, old fallback
+EOF
+}
+
+find_dev() {
+  local d vendor product bus dev
+  for d in /sys/bus/usb/devices/*; do
+    [[ -f "$d/idVendor" && -f "$d/idProduct" ]] || continue
+    vendor="$(<"$d/idVendor")"
+    product="$(<"$d/idProduct")"
+    if [[ "$vendor" == "$VID" && "$product" == "$PID" ]]; then
+      bus="$(<"$d/busnum")"
+      dev="$(<"$d/devnum")"
+      printf '/dev/bus/usb/%03d/%03d\n' "$bus" "$dev"
+      return 0
+    fi
+  done
+  return 1
+}
+
+wait_for_dfu() {
+  local end dev
+  end=$((SECONDS + TIMEOUT))
+  while (( SECONDS <= end )); do
+    if dev="$(find_dev)"; then
+      echo "$dev"
+      return 0
+    fi
+    sleep 0.25
+  done
+  return 1
+}
+
+usb_reset() {
+  local devpath="$1"
+  python - "$devpath" <<'PY'
+import fcntl, os, sys
+USBDEVFS_RESET = 0x5514
+path = sys.argv[1]
+fd = os.open(path, os.O_WRONLY)
+try:
+    fcntl.ioctl(fd, USBDEVFS_RESET, 0)
+finally:
+    os.close(fd)
+print(f"USB reset sent to {path}")
+PY
+}
+
+dfuse_leave_raw() {
+  python - <<'PY'
+import ctypes, ctypes.util, sys, time
+
+VID = 0x0483
+PID = 0xdf11
+TIMEOUT = 5000
+DFU_DETACH = 0
+DFU_DNLOAD = 1
+DFU_GETSTATUS = 3
+DFU_CLRSTATUS = 4
+DFU_ABORT = 6
+STATE_DFU_IDLE = 2
+STATE_DFU_DNBUSY = 4
+STATE_DFU_DNLOAD_IDLE = 5
+STATE_DFU_ERROR = 10
+
+libname = ctypes.util.find_library('usb-1.0') or 'libusb-1.0.so.0'
+lib = ctypes.CDLL(libname)
+
+ctx = ctypes.c_void_p()
+handle = ctypes.c_void_p()
+
+lib.libusb_init.argtypes = [ctypes.POINTER(ctypes.c_void_p)]
+lib.libusb_init.restype = ctypes.c_int
+lib.libusb_exit.argtypes = [ctypes.c_void_p]
+lib.libusb_open_device_with_vid_pid.argtypes = [ctypes.c_void_p, ctypes.c_uint16, ctypes.c_uint16]
+lib.libusb_open_device_with_vid_pid.restype = ctypes.c_void_p
+lib.libusb_claim_interface.argtypes = [ctypes.c_void_p, ctypes.c_int]
+lib.libusb_claim_interface.restype = ctypes.c_int
+lib.libusb_release_interface.argtypes = [ctypes.c_void_p, ctypes.c_int]
+lib.libusb_close.argtypes = [ctypes.c_void_p]
+lib.libusb_control_transfer.argtypes = [ctypes.c_void_p, ctypes.c_uint8, ctypes.c_uint8, ctypes.c_uint16, ctypes.c_uint16, ctypes.POINTER(ctypes.c_ubyte), ctypes.c_uint16, ctypes.c_uint]
+lib.libusb_control_transfer.restype = ctypes.c_int
+try:
+    lib.libusb_set_auto_detach_kernel_driver.argtypes = [ctypes.c_void_p, ctypes.c_int]
+    has_auto_detach = True
+except Exception:
+    has_auto_detach = False
+
+def check(rc, what):
+    if rc < 0:
+        raise RuntimeError(f'{what} failed: libusb error {rc}')
+    return rc
+
+def ctrl_in(req, length=6, value=0, index=0):
+    buf = (ctypes.c_ubyte * length)()
+    rc = lib.libusb_control_transfer(handle, 0xA1, req, value, index, buf, length, TIMEOUT)
+    check(rc, f'GET/control IN request {req}')
+    return bytes(buf[:rc])
+
+def ctrl_out(req, data=b'', value=0, index=0):
+    if data:
+        arr = (ctypes.c_ubyte * len(data)).from_buffer_copy(data)
+        ptr = arr
+        length = len(data)
+    else:
+        ptr = ctypes.POINTER(ctypes.c_ubyte)()
+        length = 0
+    rc = lib.libusb_control_transfer(handle, 0x21, req, value, index, ptr, length, TIMEOUT)
+    check(rc, f'control OUT request {req}')
+    return rc
+
+def get_status(label='status'):
+    s = ctrl_in(DFU_GETSTATUS, 6)
+    if len(s) < 6:
+        raise RuntimeError(f'{label}: short GETSTATUS: {s!r}')
+    status = s[0]
+    poll_ms = s[1] | (s[2] << 8) | (s[3] << 16)
+    state = s[4]
+    i = s[5]
+    print(f'{label}: status={status} state={state} poll={poll_ms}ms i={i}')
+    return status, poll_ms, state, i
+
+def clear_status():
+    for attempt in range(100):
+        status, poll_ms, state, _ = get_status(f'clear[{attempt}]')
+        if state == STATE_DFU_IDLE:
+            return
+        if state == STATE_DFU_ERROR:
+            ctrl_out(DFU_CLRSTATUS)
+        elif state in (STATE_DFU_DNLOAD_IDLE, 9):
+            ctrl_out(DFU_ABORT)
+        time.sleep(min(max(poll_ms / 1000.0, 0.01), 1.0))
+    raise RuntimeError('device did not reach dfuIDLE')
+
+def wait_download_idle():
+    status, poll_ms, state, _ = get_status('after DNLOAD')
+    if state == STATE_DFU_DNBUSY:
+        time.sleep(max(poll_ms / 1000.0, 0.05))
+        status, poll_ms, state, _ = get_status('after poll')
+    if state not in (STATE_DFU_DNLOAD_IDLE, STATE_DFU_IDLE):
+        print(f'warning: expected DNLOAD_IDLE/IDLE, got state {state}')
+
+rc = lib.libusb_init(ctypes.byref(ctx))
+check(rc, 'libusb_init')
+try:
+    handle = lib.libusb_open_device_with_vid_pid(ctx, VID, PID)
+    if not handle:
+        raise RuntimeError('could not open 0483:df11; permission or device disappeared')
+    if has_auto_detach:
+        lib.libusb_set_auto_detach_kernel_driver(handle, 1)
+    check(lib.libusb_claim_interface(handle, 0), 'claim interface 0')
+    try:
+        print('Running exact DfuSe leave sequence from Betaflight...')
+        clear_status()
+        addr = 0x08000000
+        payload = bytes([0x21, addr & 0xff, (addr >> 8) & 0xff, (addr >> 16) & 0xff, (addr >> 24) & 0xff])
+        print('SET_ADDRESS_POINTER 0x08000000')
+        ctrl_out(DFU_DNLOAD, payload, value=0)
+        wait_download_idle()
+        print('Zero-length DNLOAD: leave DFU / jump to app')
+        ctrl_out(DFU_DNLOAD, b'', value=0)
+        try:
+            get_status('leave')
+        except Exception as e:
+            print(f'GETSTATUS after leave failed/renumerated: {e}')
+        print('Raw DFU leave sequence sent')
+    finally:
+        try:
+            lib.libusb_release_interface(handle, 0)
+        except Exception:
+            pass
+        lib.libusb_close(handle)
+finally:
+    lib.libusb_exit(ctx)
+PY
+}
+
+if [[ "${1:-}" == "-h" || "${1:-}" == "--help" ]]; then
+  usage
+  exit 0
+fi
+
+if ! command -v dfu-util >/dev/null 2>&1; then
+  echo "Warning: dfu-util not found. Install with: sudo pacman -S dfu-util" >&2
+fi
+
+cat <<EOF
+RadioMaster Pocket USB Wake
+
+Looking for STM32 DFU device $VID:$PID ...
+EOF
+
+if ! devpath="$(wait_for_dfu)"; then
+  cat >&2 <<EOF
+No STM32 DFU device found.
+
+Check:
+  - top USB-C port, not bottom charge-only port
+  - real data cable
+  - radio currently appears as STM32 bootloader / DFU
+
+Try: dfu-util -d $VID:$PID -l
+EOF
+  exit 1
+fi
+
+echo "Found: $devpath"
+echo
+echo "NOW hold the physical POWER button on the radio. Do not release it yet."
+for ((i=COUNTDOWN; i>=1; i--)); do
+  echo "Sending wake/reset in $i ..."
+  sleep 1
+done
+
+# Betaflight's Exit DFU button does NOT just call DFU_DETACH.
+# Extracted from app.betaflight.com:
+#   clearStatus()
+#   loadAddress(0x08000000)          # DfuSe SET_ADDRESS_POINTER, DNLOAD [0x21, addr]
+#   DNLOAD with zero-length payload  # leave / manifest / jump to app
+#   GETSTATUS
+# dfu-util can emit that DfuSe leave sequence with an empty download plus :leave.
+case "$METHOD" in
+  raw)
+    echo "Sending exact Betaflight-style DFU leave control transfers ..."
+    if ! dfuse_leave_raw; then
+      if [[ "${EUID}" -ne 0 ]]; then
+        echo
+        echo "Raw USB transfer failed; retrying via sudo. Keep holding POWER."
+        exec sudo env TIMEOUT=1 COUNTDOWN=0 METHOD=raw "$0"
+      fi
+      exit 1
+    fi
+    ;;
+  leave)
+    if ! command -v dfu-util >/dev/null 2>&1; then
+      echo "dfu-util needed for METHOD=leave. Install: sudo pacman -S dfu-util" >&2
+      exit 1
+    fi
+    tmp="$(mktemp)"
+    trap 'rm -f "$tmp"' EXIT
+    echo "Sending Betaflight-like DfuSe leave sequence at 0x08000000 ..."
+    dfu-util -d "$VID:$PID" -a 0 -s 0x08000000:leave -D "$tmp" || true
+    ;;
+  detach)
+    if command -v dfu-util >/dev/null 2>&1; then
+      echo "Sending DFU detach to $VID:$PID ..."
+      dfu-util -d "$VID:$PID" -a 0 -e || true
+      sleep 0.5
+    fi
+    ;&
+  reset)
+    if [[ ! -e "$devpath" ]]; then
+      devpath="$(find_dev || true)"
+    fi
+    if [[ -n "${devpath:-}" && -e "$devpath" ]]; then
+      echo "Sending USB reset ..."
+      if ! usb_reset "$devpath"; then
+        if [[ "${EUID}" -ne 0 ]]; then
+          echo
+          echo "USB reset needs permission; retrying via sudo. Keep holding POWER."
+          exec sudo env TIMEOUT=1 COUNTDOWN=0 METHOD=reset "$0"
+        fi
+        exit 1
+      fi
+    else
+      echo "DFU device disappeared; that may already be enough."
+    fi
+    ;;
+  *)
+    echo "Unknown METHOD=$METHOD. Use raw, leave, reset, or detach." >&2
+    exit 2
+    ;;
+esac
+
+echo
+echo "Keep holding POWER until the EdgeTX screen lights up, then release."
+echo "After boot, choose USB Joystick/HID if prompted."
+echo
+echo "Quick check after it boots:"
+echo "  lsusb"
+echo "  ls /dev/input/by-id/"
