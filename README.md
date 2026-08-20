@@ -61,6 +61,21 @@ After EdgeTX boots, choose:
 USB Joystick / HID
 ```
 
+### First boot: transmitter battery warning
+
+Because the radio is running without batteries, EdgeTX may repeatedly play a low battery warning such as:
+
+```text
+Transmitter battery low
+```
+
+To silence it, lower the radio volume in EdgeTX:
+
+1. Press `SYS`.
+2. Press `PAGE` three times to reach the radio setup page with audio settings.
+3. Scroll to `Volume`.
+4. Turn the volume down.
+
 Then check Linux sees the joystick:
 
 ```bash
